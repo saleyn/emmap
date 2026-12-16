@@ -535,15 +535,21 @@ static ERL_NIF_TERM emmap_open(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv
     }
 
     if (fd < 0) {
-      if (errno == ENOENT) {
+      if (errno == ENOENT && (open_flags & O_CREAT) == 0) {
         if (len == 0)
           return make_error_tuple(env, "File doesn't exist, zero Len and missing {size, N} option");
-        if ((open_flags & O_CREAT) != 0)
-          return make_error_tuple(env, "Missing 'create' option");
+        return make_error_tuple(env, "Missing 'create' option");
       }
 
       debug(dbg, "open: %s\r\n", strerror_compat(errno));
       return make_error_tuple(env, errno);
+    }
+
+    // Don't leave a freshly created file behind if there is nothing to map
+    if (!exists && len == 0) {
+      close(fd);
+      unlink(path);
+      return make_error_tuple(env, "File doesn't exist, zero Len and missing {size, N} option");
     }
 
     off_t fsize = 0;
