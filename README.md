@@ -1,6 +1,10 @@
 ![Emmap](assets/emmap-banner.png)
 
 [![build](https://github.com/saleyn/emmap/actions/workflows/erlang.yml/badge.svg)](https://github.com/saleyn/emmap/actions/workflows/erlang.yml)
+[![hex.pm version](https://img.shields.io/hexpm/v/emmap.svg?style=flat)](https://hex.pm/packages/emmap)
+[![Hex Docs](https://img.shields.io/badge/hex-docs-lightgreen.svg?style=flat)](https://hexdocs.pm/emmap/)
+[![downloads](https://img.shields.io/hexpm/dt/emmap.svg)](https://hex.pm/packages/emmap)
+
 
 `emmap` is an erlang library implements an ability to use memory map files in the memory of the
 Erlang virtual machine.  It offers three sets of functions to implement:
@@ -40,7 +44,7 @@ From this point, `Mem` can be used either with the `file` or with the `emmap` fu
 interchangeably:
 
 - `{ok, Binary} = file:pread(Mem, Position, Length)` read Length bytes at Position in the file.
-- `ok = file:pwrite(Mem, Position, Binary)` writes to the given position. 
+- `ok = file:pwrite(Mem, Position, Binary)` writes to the given position.
 - `{ok, Binary} = file:read(Mem, Length)` read 1..Length bytes from current position, or return
   `eof` if pointer is at end of file.
 - `{ok, Pos} = file:position(Mem, Where)` see file:position/2 documentation.

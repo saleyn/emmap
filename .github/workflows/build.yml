@@ -1,4 +1,4 @@
-name: build
+name: Build
 
 on:
   push:
@@ -18,12 +18,21 @@ jobs:
       matrix:
         os: [ linux ]
         compiler:
-          - { compiler: GNU-12,  CC: gcc-12,   CXX: g++-12 }
-          - { compiler: GNU-11,  CC: gcc-11,   CXX: g++-11 }
-          - { compiler: LLVM-12, CC: clang-12, CXX: clang++-12 }
-          - { compiler: LLVM-11, CC: clang-11, CXX: clang++-11 }
-        otp: ["25.0.4"]
-
+          - { compiler: GNU-14,  CC: gcc-14,      CXX: g++-14 }
+          - { compiler: GNU-12,  CC: gcc-12,      CXX: g++-12 }
+          - { compiler: LLVM-18, CC: clang-18,    CXX: clang++-18 }
+          - { compiler: LLVM-16, CC: clang-16,    CXX: clang++-16 }
+        otp: [28, 29]
+        exclude:
+          # GCC 14 and clang 18 are only available in OTP 28 (Debian Bookworm+)
+          - { otp: 27, compiler: { compiler: GNU-14 } }
+          - { otp: 27, compiler: { compiler: LLVM-18 } }
+          # GCC 12 and clang 16 are available in OTP 27 (Debian Bookworm)
+          - { otp: 28, compiler: { compiler: GNU-12 } }
+          - { otp: 28, compiler: { compiler: LLVM-16 } }
+          # GCC 12 and clang 16 are available in OTP 27 (Debian Bookworm)
+          - { otp: 29, compiler: { compiler: GNU-12 } }
+          - { otp: 29, compiler: { compiler: LLVM-16 } }
     steps:
     - uses: actions/checkout@v2
     - name: Compile

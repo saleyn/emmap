@@ -1,0 +1,417 @@
+name: Release
+
+on:
+  # Run after a successful push build on master. The version is verified below
+  # before any tag is created.
+  workflow_run:
+    workflows: ["Build"]
+    types: [completed]
+    branches: [master]
+  workflow_dispatch:
+    # Manual trigger for creating git tags and GitHub releases.
+    # Publishing to Hex.pm requires production environment confirmation.
+    inputs:
+      version:
+        description: "Expected version in src/emmap.app.src (optional; must match if given)"
+        required: false
+        type: string
+
+env:
+  # Number of most-recent Hex.pm releases to keep active (not retire).
+  KEEP_RELEASES: 5
+
+jobs:
+  detect:
+    name: Detect version bump
+    runs-on: ubuntu-latest
+    # Only a successful push build of master, or a manual dispatch.
+    if: >
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') ||
+      github.event_name == 'workflow_dispatch'
+    outputs:
+      should_tag: ${{ steps.resolve.outputs.should_tag }}
+      version:    ${{ steps.resolve.outputs.version }}
+      commit:     ${{ steps.resolve.outputs.commit }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve release version
+        id: resolve
+        env:
+          EVENT_NAME:   ${{ github.event_name }}
+          BUILT_SHA:    ${{ github.event.workflow_run.head_sha }}
+          EVENT_SHA:    ${{ github.sha }}
+          EXPECTED_VSN: ${{ github.event.inputs.version }}
+        run: |
+          # The commit to release is the one that was built (workflow_run) or the
+          # dispatched commit (manual).
+          case "$EVENT_NAME" in
+            workflow_run) COMMIT="$BUILT_SHA" ;;
+            *)            COMMIT="$EVENT_SHA" ;;
+          esac
+
+          # Version as declared in emmap.app.src at that commit.
+          VERSION=$(git show "$COMMIT:src/emmap.app.src" 2>/dev/null | \
+                    sed -nE '/\{vsn/{s/.*\{vsn,\s*"([^"]+)".*/\1/p; q}')
+
+          if [ -z "$VERSION" ]; then
+            echo "ERROR: Could not read version from src/emmap.app.src at $COMMIT"
+            echo "should_tag=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          if [ -n "$EXPECTED_VSN" ] && [ "$EXPECTED_VSN" != "$VERSION" ]; then
+            echo "ERROR: Requested version $EXPECTED_VSN does not match src/emmap.app.src version $VERSION at $COMMIT"
+            exit 1
+          fi
+
+          echo "Found version $VERSION in src/emmap.app.src at commit ${COMMIT:0:7}"
+
+          # A version is "bumped" when it has no tag yet. Once tagged, later runs are no-ops.
+          if git tag -l "$VERSION" | grep -q .; then
+            echo "Tag $VERSION already exists, skipping"
+            echo "version=$VERSION"  >> $GITHUB_OUTPUT
+            echo "commit=$COMMIT"    >> $GITHUB_OUTPUT
+            echo "should_tag=false"  >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          echo "Version $VERSION is not tagged yet, will create tag and release"
+          echo "version=$VERSION"  >> $GITHUB_OUTPUT
+          echo "commit=$COMMIT"    >> $GITHUB_OUTPUT
+          echo "should_tag=true"   >> $GITHUB_OUTPUT
+
+      - name: Summary
+        if: always()
+        env:
+          SHOULD_TAG: ${{ steps.resolve.outputs.should_tag }}
+          VERSION:    ${{ steps.resolve.outputs.version }}
+          COMMIT:     ${{ steps.resolve.outputs.commit }}
+          EVENT:      ${{ github.event_name }}
+          OUTCOME:    ${{ steps.resolve.outcome }}
+        run: |
+          {
+            echo "### Release Version Detection"
+            echo
+            echo "- **Trigger**: $EVENT"
+            echo "- **Version**: ${VERSION:-_not found_}"
+            echo "- **Commit**: ${COMMIT:-_unknown_}"
+            if [ "$OUTCOME" = "failure" ]; then
+              echo "- **Result**: failed (see the Resolve release version step)"
+            elif [ "$SHOULD_TAG" = "true" ]; then
+              echo "- **Result**: new version, will verify build, create tag ${VERSION} and release"
+            elif [ -n "$VERSION" ]; then
+              echo "- **Result**: tag ${VERSION} already exists, nothing to do"
+            else
+              echo "- **Result**: no version found, nothing to do"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify-build:
+    # Compiles and tests the exact commit being released. Runs before tagging, so a
+    # failed build leaves no tag behind.
+    name: Verify build of release commit
+    runs-on: ubuntu-latest
+    needs: [detect]
+    if: needs.detect.outputs.should_tag == 'true'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.detect.outputs.commit }}
+
+      - name: Setup Erlang/OTP and Rebar3
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "> 0"
+          rebar3-version: '3'
+
+      - name: Compile
+        run: make
+
+      - name: Test
+        run: make test
+
+  create-tag:
+    name: Create Tag
+    runs-on: ubuntu-latest
+    needs: [detect, verify-build]
+    if: needs.detect.outputs.should_tag == 'true'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Don't let checkout persist its own GITHUB_TOKEN credential helper —
+          # it conflicts with (and wins over) the RELEASE_PAT we embed in the
+          # push URL below, causing the push to authenticate as
+          # github-actions[bot] (which lacks permission) instead of RELEASE_PAT.
+          persist-credentials: false
+
+      - name: Create and push tag ${{ needs.detect.outputs.version }}
+        env:
+          RELEASE_PAT: ${{ secrets.RELEASE_PAT }}
+        run: |
+          VERSION="${{ needs.detect.outputs.version }}"
+          COMMIT="${{ needs.detect.outputs.commit }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          REMOTE="https://x-access-token:${RELEASE_PAT}@github.com/${{ github.repository }}.git"
+
+          git tag "$VERSION" "$COMMIT"
+          git push "$REMOTE" "$VERSION"
+
+          {
+            echo "### :bookmark: Tag created"
+            echo
+            echo "- **Tag**: \`$VERSION\`"
+            echo "- **Commit**: \`${COMMIT:0:7}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  create-github-release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs: [detect, create-tag]
+    if: needs.detect.outputs.should_tag == 'true'
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.detect.outputs.commit }}
+
+      - name: Get optional changelog entry
+        id: changelog
+        run: |
+          # Extract changelog for this version
+          VERSION="${{ needs.detect.outputs.version }}"
+          # Look for the version in CHANGELOG or fall back to generated notes
+          if [ -f "CHANGELOG" ]; then
+            # Extract section between version header and next version header
+            awk "/^## ${VERSION#v}/{flag=1;next}/^## v[0-9]/{flag=0}flag" CHANGELOG > changelog.txt
+            if [ -s changelog.txt ]; then
+              echo "has_changelog=true" >> $GITHUB_OUTPUT
+            else
+              echo "has_changelog=false" >> $GITHUB_OUTPUT
+            fi
+          else
+            echo "has_changelog=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Create Github Release ${{ needs.detect.outputs.version }}
+        id: release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: ${{ needs.detect.outputs.version }}
+          body_path: ${{ steps.changelog.outputs.has_changelog == 'true' && 'changelog.txt' || '' }}
+          generate_release_notes: ${{ steps.changelog.outputs.has_changelog != 'true' }}
+          draft: false
+          prerelease: ${{ contains(needs.detect.outputs.version, 'alpha') || contains(needs.detect.outputs.version, 'beta') || contains(needs.detect.outputs.version, 'rc') }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create Summary for Release ${{ needs.detect.outputs.version }}
+        env:
+          VERSION:   ${{ needs.detect.outputs.version }}
+          COMMIT:    ${{ needs.detect.outputs.commit }}
+          RELEASE_URL: ${{ steps.release.outputs.url }}
+          CHANGELOG: ${{ steps.changelog.outputs.has_changelog == 'true' && 'CHANGELOG' || 'generated release notes' }}
+        run: |
+          {
+            echo "### :label: Created GitHub release \`$VERSION\`"
+            echo
+            echo "- **Commit**: \`${COMMIT:0:7}\`"
+            echo "- **Release notes**: $CHANGELOG"
+            if [ -n "$RELEASE_URL" ]; then
+              echo "- **URL**: $RELEASE_URL"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish-to-hex:
+    name: Publish to Hex.pm
+    runs-on: ubuntu-latest
+    needs: [detect, create-github-release]
+    if: needs.detect.outputs.should_tag == 'true'
+    environment: production
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Publish exactly the tagged commit, not whatever master points to now.
+          ref: ${{ needs.detect.outputs.commit }}
+
+      - name: Setup Erlang/OTP and Rebar3
+        uses: erlef/setup-beam@v1
+        with:
+          # Latest that excludes pre-releases
+          otp-version: "> 0"
+          elixir-version: "> 0"
+          rebar3-version: '3'
+          hexpm-mirrors: |
+            https://builds.hex.pm
+            https://cdn.jsdelivr.net/hex
+
+      - name: Check if version is already published
+        id: should_publish
+        run: |
+          VERSION="${{ needs.detect.outputs.version }}"
+          APP="emmap"
+
+          INSERTED_AT=$(curl -fsS "https://hex.pm/api/packages/$APP" \
+            | jq -r --arg v "$VERSION" '.releases[] | select(.version == $v) | .inserted_at')
+
+          if [ -z "$INSERTED_AT" ]; then
+            echo "publish=true" >> $GITHUB_OUTPUT
+            echo "Version $VERSION not yet published — will publish"
+          else
+            PUBLISHED_TS=$(date -u -d "$INSERTED_AT" +%s)
+            NOW_TS=$(date -u +%s)
+            AGE=$((NOW_TS - PUBLISHED_TS))
+
+            # Hex.pm only allows replacing a release within 1 hour of publication.
+            if [ "$AGE" -lt 3600 ]; then
+              echo "publish=replace" >> $GITHUB_OUTPUT
+              echo "Version $VERSION published $((AGE / 60)) minutes ago — will replace"
+            else
+              echo "publish=false" >> $GITHUB_OUTPUT
+              echo "Version $VERSION published $((AGE / 60)) minutes ago — too old to replace, skipping"
+            fi
+          fi
+
+      - name: Publish to Hex.pm
+        id: publish
+        if: steps.should_publish.outputs.publish != 'false'
+        env:
+          HEX_API_KEY: ${{ secrets.HEX_API_KEY }}
+        run: |
+          VERSION="${{ needs.detect.outputs.version }}"
+          APP="emmap"
+          if [ "${{ steps.should_publish.outputs.publish }}" = "replace" ]; then
+            echo "Replacing $APP $VERSION (published within the last hour)"
+            rebar3 hex publish --repo hexpm --yes --replace
+          else
+            echo "Publishing $APP $VERSION"
+            rebar3 hex publish --repo hexpm --yes
+          fi
+
+      - name: Summary for Hex.pm publish
+        if: always()
+        env:
+          VERSION:   ${{ needs.detect.outputs.version }}
+          ACTION:    ${{ steps.should_publish.outputs.publish }}
+          OUTCOME:   ${{ steps.publish.outcome }}
+        run: |
+          case "$ACTION" in
+            true)    RESULT="published to Hex.pm" ;;
+            replace) RESULT="replaced on Hex.pm (was published within the last hour)" ;;
+            false)   RESULT="skipped (already published on Hex.pm and too old to replace)" ;;
+            *)       RESULT="not run (publish check did not complete)" ;;
+          esac
+          if [ "$OUTCOME" = "failure" ]; then RESULT="FAILED to publish to Hex.pm"; fi
+          {
+            echo "### :package: Hex.pm"
+            echo
+            echo "- **Package**: \`emmap $VERSION\`"
+            echo "- **Result**: $RESULT"
+            echo "- **URL**: https://hex.pm/packages/emmap/$VERSION"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Retire prior versions
+        if: steps.should_publish.outputs.publish != 'false'
+        run: |
+          set +e
+          APP="emmap"
+
+          # Releases are returned newest-first. Limit the list to the most recent
+          # KEEP_RELEASES + 5 versions so the retirement pass only evaluates a
+          # bounded recent window rather than the whole history.
+          VSNS=$(curl -fsS "https://hex.pm/api/packages/$APP" | jq -r '.releases[0:'"$((KEEP_RELEASES + 5))"'] | .[].version')
+
+          if [ -z "$VSNS" ]; then
+            echo "$APP: no releases were found on Hex"
+            exit 0
+          fi
+
+          echo "Releases (newest first):"
+          printf '%s\n' "$VSNS"
+
+          # Keep the KEEP_RELEASES most recent versions untouched; only
+          # consider retiring anything older than that.
+          KEEP=$(printf '%s\n' "$VSNS" | head -n "$KEEP_RELEASES")
+          CANDIDATES=$(printf '%s\n' "$VSNS" | tail -n +"$((KEEP_RELEASES + 1))")
+
+          if [ -z "$CANDIDATES" ]; then
+            echo "$APP: $KEEP_RELEASES or fewer releases, nothing to retire"
+            exit 0
+          fi
+
+          echo "Keeping latest versions:"
+          printf '%s\n' "$KEEP"
+
+          for VSN in $CANDIDATES; do
+            RETIREMENT=$(curl -fsS "https://hex.pm/api/packages/$APP/releases/$VSN" | jq -r '.retirement')
+            if [ "$RETIREMENT" = "null" ]; then
+              echo "Retiring version $VSN of $APP on Hex..."
+              mix hex.retire $APP $VSN deprecated --message "Deprecated"
+            else
+              echo "$APP $VSN is already retired, skipping"
+            fi
+          done
+        env:
+          HEX_API_KEY: ${{ secrets.HEX_API_KEY }}
+
+  cleanup-on-publish-failure:
+    # If the Hex.pm publish is rejected at the production approval, or fails, undo the
+    # tag and release created earlier in this run so that a rerun can start again.
+    name: Remove tag and release after failed Hex.pm publish
+    runs-on: ubuntu-latest
+    needs: [detect, create-github-release, publish-to-hex]
+    if: >
+      always() && needs.detect.outputs.should_tag == 'true' &&
+      (needs.publish-to-hex.result == 'failure' || needs.publish-to-hex.result == 'cancelled')
+    permissions:
+      contents: write
+
+    steps:
+      - name: Delete GitHub release and tag
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PAT }}
+          REPO:     ${{ github.repository }}
+          VERSION:  ${{ needs.detect.outputs.version }}
+        run: |
+          if gh release view "$VERSION" --repo "$REPO" >/dev/null 2>&1; then
+            gh release delete "$VERSION" --repo "$REPO" --yes
+            echo "Deleted GitHub release $VERSION"
+          else
+            echo "No GitHub release $VERSION to delete"
+          fi
+          if git ls-remote --tags "https://github.com/$REPO.git" "refs/tags/$VERSION" | grep -q .; then
+            gh api -X DELETE "repos/$REPO/git/refs/tags/$VERSION"
+            echo "Deleted tag $VERSION"
+          else
+            echo "No tag $VERSION to delete"
+          fi
+
+      - name: Summary
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+          RESULT:  ${{ needs.publish-to-hex.result }}
+        run: |
+          {
+            echo "### :wastebasket: Rolled back release $VERSION"
+            echo
+            echo "Hex.pm publish result was \`$RESULT\` (rejected or failed), so the tag and GitHub release were removed."
+          } >> "$GITHUB_STEP_SUMMARY"
